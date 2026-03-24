@@ -1,0 +1,303 @@
+name: Claude Dogfood Review
+
+# Runs the /dogfood skill via Claude Code CLI against the Vercel preview.
+# Claude drives agent-browser in a full agentic loop, produces a structured
+# report with step-by-step screenshots and reproduction evidence, then uploads
+# everything as a downloadable workflow artifact and posts a summary comment.
+#
+# Trigger: comment "/dogfood" on any PR
+#
+# Required GitHub Secrets:
+#   ANTHROPIC_API_KEY          – Claude API key (console.anthropic.com)
+#   PREVIEW_TEST_USER_EMAIL    – test account email
+#   PREVIEW_TEST_USER_PASSWORD       – test account password 
+#
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  pull-requests: write
+  deployments: read
+  contents: read
+
+jobs:
+  dogfood:
+    name: Dogfood with Claude
+    runs-on: ubuntu-latest
+
+    if: >-
+      github.event.issue.pull_request != null &&
+      contains(github.event.comment.body, '/dogfood')
+
+    steps:
+      # ── Setup ────────────────────────────────────────────────────────────────
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history so git diff origin/main works
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ── Resolve PR number and commit SHA ─────────────────────────────────────
+
+      - name: Get PR info
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let prNumber, headSha;
+
+            if (context.eventName === 'pull_request') {
+              prNumber = context.payload.pull_request.number;
+              headSha  = context.payload.pull_request.head.sha;
+            } else {
+              prNumber = context.payload.issue.number;
+              const { data: pr } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo:  context.repo.repo,
+                pull_number: prNumber,
+              });
+              headSha = pr.head.sha;
+            }
+
+            core.setOutput('number', String(prNumber));
+            core.setOutput('sha',    headSha);
+            console.log(`PR #${prNumber}  SHA: ${headSha}`);
+
+      # ── Install dependencies ──────────────────────────────────────────────────
+
+      - name: Install agent-browser
+        run: npm install -g agent-browser
+
+      - name: Install Playwright browser (Chromium)
+        run: npx playwright install chromium --with-deps
+
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      # ── Wait for Vercel preview deployment ───────────────────────────────────
+
+      - name: Wait for Vercel preview URL
+        id: vercel
+        uses: actions/github-script@v7
+        timeout-minutes: 10
+        with:
+          script: |
+            const sha            = '${{ steps.pr.outputs.sha }}';
+            const maxWaitMs      = 9 * 60 * 1000;
+            const pollIntervalMs = 15 * 1000;
+            const start          = Date.now();
+
+            while (Date.now() - start < maxWaitMs) {
+              const { data: deployments } = await github.rest.repos.listDeployments({
+                owner:    context.repo.owner,
+                repo:     context.repo.repo,
+                sha,
+                per_page: 10,
+              });
+
+              for (const dep of deployments) {
+                if (!dep.environment.toLowerCase().includes('preview')) continue;
+
+                const { data: statuses } = await github.rest.repos.listDeploymentStatuses({
+                  owner:         context.repo.owner,
+                  repo:          context.repo.repo,
+                  deployment_id: dep.id,
+                  per_page:      1,
+                });
+
+                const latest = statuses[0];
+
+                if (latest?.state === 'success') {
+                  const url = latest.target_url || latest.environment_url;
+                  if (url) {
+                    core.setOutput('url', url);
+                    console.log(`✅ Preview ready: ${url}`);
+                    return;
+                  }
+                }
+
+                if (latest?.state === 'failure' || latest?.state === 'error') {
+                  core.setFailed(`Vercel deployment failed (state: ${latest.state})`);
+                  return;
+                }
+              }
+
+              const elapsed = Math.round((Date.now() - start) / 1000);
+              console.log(`⏳ Preview not ready yet (${elapsed}s elapsed). Retrying…`);
+              await new Promise(r => setTimeout(r, pollIntervalMs));
+            }
+
+            core.setFailed('Timed out waiting for Vercel preview deployment (9 min)');
+
+      # ── Run /dogfood via Claude Code ──────────────────────────────────────────
+      # Claude Code runs the /dogfood skill in headless (-p) mode.
+      # The skill drives agent-browser to authenticate, visit pages, fill forms,
+      # and capture screenshots — producing a structured report in dogfood-output/.
+      #
+      # --allowedTools: auto-approve every tool the dogfood skill needs so Claude
+      #   doesn't prompt for confirmation in non-interactive mode.
+
+      - name: Run Claude dogfood
+        id: dogfood
+        timeout-minutes: 60
+        env:
+          ANTHROPIC_API_KEY:               ${{ secrets.ANTHROPIC_API_KEY }}
+          PREVIEW_TEST_USER_EMAIL:         ${{ secrets.PREVIEW_TEST_USER_EMAIL }}
+          PREVIEW_TEST_USER_PASSWORD:      ${{ secrets.PREVIEW_TEST_USER_PASSWORD }}
+        run: |
+          claude -p "
+            First, run \`git diff origin/main --stat\` and \`git diff origin/main --name-only\`
+            to understand what changed in this PR. Read the changed files to get context on
+            the nature of the changes (new feature, bug fix, refactor, etc.).
+
+            Then run /dogfood ${{ steps.vercel.outputs.url }} — but focus your testing
+            specifically on the parts of the app affected by those changes. If a receipt
+            form was changed, prioritise testing that form. If only backend/DB files changed,
+            focus on the pages that surface that data. Use the diff context to write a more
+            targeted and useful dogfood report than you would from a generic full-app sweep.
+
+            To log in to the app, use these credentials:
+              Email:    \$PREVIEW_TEST_USER_EMAIL
+              Password: \$PREVIEW_TEST_USER_PASSWORD
+            These are available as environment variables in your shell.
+            Always reference them as environment variables — never interpolate
+            the literal values into shell strings, as the password may contain
+            special characters.
+          " \
+            --allowedTools "Bash,Read,Write,Glob,Grep,Agent,WebFetch,Skill" \
+            --output-format json \
+            2>&1 | tee /tmp/claude-raw.json || true
+
+      # ── Upload all dogfood artifacts ──────────────────────────────────────────
+      # The /dogfood skill writes its report and screenshots to dogfood-output/.
+      # Upload that directory plus the raw Claude output as a single artifact.
+
+      - name: Upload dogfood artifacts
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dogfood-pr-${{ steps.pr.outputs.number }}
+          path: |
+            dogfood-output/
+            /tmp/claude-raw.json
+          retention-days: 14
+
+      # ── Post PR comment ───────────────────────────────────────────────────────
+
+      - name: Post review comment
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          PREVIEW_URL:  ${{ steps.vercel.outputs.url }}
+          GH_SERVER:    ${{ github.server_url }}
+          GH_REPO:      ${{ github.repository }}
+          GH_RUN_ID:    ${{ github.run_id }}
+        with:
+          script: |
+            const fs   = require('fs');
+            const path = require('path');
+
+            const runUrl      = `${process.env.GH_SERVER}/${process.env.GH_REPO}/actions/runs/${process.env.GH_RUN_ID}`;
+            const artifactUrl = process.env.ARTIFACT_URL;
+            const previewUrl  = process.env.PREVIEW_URL;
+
+            // Read the report Claude's dogfood skill wrote to disk
+            let report = '';
+            try {
+              report = fs.readFileSync('dogfood-output/report.md', 'utf8');
+            } catch {
+              try {
+                // Fallback: extract text content from the raw Claude JSON output
+                const raw = JSON.parse(fs.readFileSync('/tmp/claude-raw.json', 'utf8'));
+                const lastMsg = raw?.messages?.findLast?.(m => m.role === 'assistant');
+                const text = lastMsg?.content?.find?.(c => c.type === 'text')?.text ?? '';
+                report = text || `> ⚠️ No report file found. Check the [workflow logs](${runUrl}) for details.`;
+              } catch {
+                report = `> ⚠️ Could not read dogfood report. Check the [workflow logs](${runUrl}) for details.`;
+              }
+            }
+
+            // Upload screenshots to GitHub's image CDN so they can be embedded
+            // inline in the PR comment (same mechanism as drag-and-drop uploads).
+            // Cap at 20 screenshots to keep the comment a reasonable length.
+            let screenshotMd = '';
+            try {
+              const dir = 'dogfood-output';
+              const pngs = fs.readdirSync(dir)
+                .filter(f => f.endsWith('.png'))
+                .sort()
+                .slice(0, 20);
+
+              const uploaded = [];
+              for (const filename of pngs) {
+                try {
+                  const buf = fs.readFileSync(path.join(dir, filename));
+                  const res = await fetch(
+                    `https://uploads.github.com/repos/${context.repo.owner}/${context.repo.repo}/issues/assets?name=${encodeURIComponent(filename)}`,
+                    {
+                      method:  'POST',
+                      headers: {
+                        Authorization:   `Bearer ${process.env.GITHUB_TOKEN}`,
+                        'Content-Type':  'image/png',
+                        'Content-Length': String(buf.length),
+                      },
+                      body: buf,
+                    }
+                  );
+                  if (res.ok) {
+                    const { url } = await res.json();
+                    if (url) uploaded.push({ filename, url });
+                  } else {
+                    console.log(`⚠️  Failed to upload ${filename}: ${res.status}`);
+                  }
+                } catch (err) {
+                  console.log(`⚠️  Error uploading ${filename}: ${err.message}`);
+                }
+              }
+
+              if (uploaded.length > 0) {
+                screenshotMd = [
+                  '',
+                  '<details>',
+                  `<summary>📸 Screenshots (${uploaded.length})</summary>`,
+                  '',
+                  ...uploaded.map(({ filename, url }) => `![${filename}](${url})`),
+                  '',
+                  '</details>',
+                ].join('\n');
+              }
+            } catch (err) {
+              console.log(`⚠️  Screenshot upload skipped: ${err.message}`);
+            }
+
+            const artifactMd = artifactUrl
+              ? `\n\n📁 **[Download Full Artifact](${artifactUrl})**`
+              : '';
+
+            const body = [
+              '## 🐕 Claude Dogfood Review',
+              '',
+              report,
+              screenshotMd,
+              artifactMd,
+              '',
+              '---',
+              `🔗 Preview URL: ${previewUrl}`,
+              `🔧 [View workflow run](${runUrl})`,
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: ${{ steps.pr.outputs.number }},
+              body,
+            });
