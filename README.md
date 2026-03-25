@@ -86,6 +86,6 @@ This workflow is intentionally a starting point. Common things to adapt:
 ## Notes
 
 - The Claude step has a 60-minute timeout to accommodate complex testing sessions
-- Screenshots are uploaded to GitHub's image CDN and embedded inline in the PR comment (capped at 20)
+- Screenshots are committed to a `dogfood-screenshots/pr-{number}` branch and embedded inline in the PR comment via `raw.githubusercontent.com` URLs (capped at 20). GitHub has no token-accessible API for attaching images to comments — the browser upload flow requires a session cookie.
 - Raw Claude JSON output is included in the artifact alongside the report for debugging
 - If `dogfood-output/report.md` is not found, the workflow falls back to extracting the last assistant message from the raw Claude output

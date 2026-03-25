@@ -10,7 +10,7 @@ name: Claude Dogfood Review
 # Required GitHub Secrets:
 #   ANTHROPIC_API_KEY          – Claude API key (console.anthropic.com)
 #   PREVIEW_TEST_USER_EMAIL    – test account email
-#   PREVIEW_TEST_USER_PASSWORD       – test account password 
+#   PREVIEW_TEST_USER_PASSWORD       – test account password
 #
 
 on:
@@ -20,7 +20,7 @@ on:
 permissions:
   pull-requests: write
   deployments: read
-  contents: read
+  contents: write
 
 jobs:
   dogfood:
@@ -175,6 +175,52 @@ jobs:
             --output-format json \
             2>&1 | tee /tmp/claude-raw.json || true
 
+      # ── Push screenshots to a dedicated branch ────────────────────────────────
+      # GitHub has no API for attaching images to PR comments — the browser upload
+      # flow requires a session cookie and is not accessible to tokens. Instead we
+      # push screenshots to a long-lived branch and reference the raw URLs inline.
+
+      - name: Push screenshots to branch
+        id: screenshots
+        if: always()
+        run: |
+          BRANCH="dogfood-screenshots/pr-${{ steps.pr.outputs.number }}"
+
+          # Nothing to do if Claude produced no screenshots
+          if [ -z "$(ls dogfood-output/*.png 2>/dev/null)" ]; then
+            echo "No screenshots found — skipping branch push"
+            echo "branch=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Stash screenshots outside the working tree before switching branches
+          mkdir -p /tmp/dogfood-screenshots
+          cp dogfood-output/*.png /tmp/dogfood-screenshots/
+
+          # Create or reset the screenshots branch (orphan keeps it lean)
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null 2>&1; then
+            git fetch origin "$BRANCH"
+            git checkout "$BRANCH"
+          else
+            git checkout --orphan "$BRANCH"
+            git rm -rf . --quiet 2>/dev/null || true
+          fi
+
+          mkdir -p dogfood-screenshots
+          cp /tmp/dogfood-screenshots/*.png dogfood-screenshots/
+
+          git add dogfood-screenshots/
+          git commit -m "Dogfood screenshots – PR #${{ steps.pr.outputs.number }}"
+          git push origin "$BRANCH" --force
+
+          # Return to the PR branch so subsequent steps see the right working tree
+          git checkout -
+
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
       # ── Upload all dogfood artifacts ──────────────────────────────────────────
       # The /dogfood skill writes its report and screenshots to dogfood-output/.
       # Upload that directory plus the raw Claude output as a single artifact.
@@ -196,11 +242,12 @@ jobs:
         if: always()
         uses: actions/github-script@v7
         env:
-          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
-          PREVIEW_URL:  ${{ steps.vercel.outputs.url }}
-          GH_SERVER:    ${{ github.server_url }}
-          GH_REPO:      ${{ github.repository }}
-          GH_RUN_ID:    ${{ github.run_id }}
+          ARTIFACT_URL:       ${{ steps.upload.outputs.artifact-url }}
+          PREVIEW_URL:        ${{ steps.vercel.outputs.url }}
+          SCREENSHOTS_BRANCH: ${{ steps.screenshots.outputs.branch }}
+          GH_SERVER:          ${{ github.server_url }}
+          GH_REPO:            ${{ github.repository }}
+          GH_RUN_ID:          ${{ github.run_id }}
         with:
           script: |
             const fs   = require('fs');
@@ -209,6 +256,7 @@ jobs:
             const runUrl      = `${process.env.GH_SERVER}/${process.env.GH_REPO}/actions/runs/${process.env.GH_RUN_ID}`;
             const artifactUrl = process.env.ARTIFACT_URL;
             const previewUrl  = process.env.PREVIEW_URL;
+            const branch      = process.env.SCREENSHOTS_BRANCH;
 
             // Read the report Claude's dogfood skill wrote to disk
             let report = '';
@@ -226,57 +274,32 @@ jobs:
               }
             }
 
-            // Upload screenshots to GitHub's image CDN so they can be embedded
-            // inline in the PR comment (same mechanism as drag-and-drop uploads).
-            // Cap at 20 screenshots to keep the comment a reasonable length.
+            // Build screenshot markdown using raw.githubusercontent.com URLs.
+            // GitHub has no token-accessible API for attaching images to comments,
+            // so screenshots are committed to a dedicated branch and linked directly.
             let screenshotMd = '';
-            try {
-              const dir = 'dogfood-output';
-              const pngs = fs.readdirSync(dir)
-                .filter(f => f.endsWith('.png'))
-                .sort()
-                .slice(0, 20);
+            if (branch) {
+              try {
+                const pngs = fs.readdirSync('dogfood-output')
+                  .filter(f => f.endsWith('.png'))
+                  .sort()
+                  .slice(0, 20);
 
-              const uploaded = [];
-              for (const filename of pngs) {
-                try {
-                  const buf = fs.readFileSync(path.join(dir, filename));
-                  const res = await fetch(
-                    `https://uploads.github.com/repos/${context.repo.owner}/${context.repo.repo}/issues/assets?name=${encodeURIComponent(filename)}`,
-                    {
-                      method:  'POST',
-                      headers: {
-                        Authorization:   `Bearer ${process.env.GITHUB_TOKEN}`,
-                        'Content-Type':  'image/png',
-                        'Content-Length': String(buf.length),
-                      },
-                      body: buf,
-                    }
-                  );
-                  if (res.ok) {
-                    const { url } = await res.json();
-                    if (url) uploaded.push({ filename, url });
-                  } else {
-                    console.log(`⚠️  Failed to upload ${filename}: ${res.status}`);
-                  }
-                } catch (err) {
-                  console.log(`⚠️  Error uploading ${filename}: ${err.message}`);
+                if (pngs.length > 0) {
+                  const base = `https://raw.githubusercontent.com/${context.repo.owner}/${context.repo.repo}/${branch}/dogfood-screenshots`;
+                  screenshotMd = [
+                    '',
+                    '<details>',
+                    `<summary>📸 Screenshots (${pngs.length})</summary>`,
+                    '',
+                    ...pngs.map(f => `![${f}](${base}/${encodeURIComponent(f)})`),
+                    '',
+                    '</details>',
+                  ].join('\n');
                 }
+              } catch (err) {
+                console.log(`⚠️  Screenshot embed skipped: ${err.message}`);
               }
-
-              if (uploaded.length > 0) {
-                screenshotMd = [
-                  '',
-                  '<details>',
-                  `<summary>📸 Screenshots (${uploaded.length})</summary>`,
-                  '',
-                  ...uploaded.map(({ filename, url }) => `![${filename}](${url})`),
-                  '',
-                  '</details>',
-                ].join('\n');
-              }
-            } catch (err) {
-              console.log(`⚠️  Screenshot upload skipped: ${err.message}`);
             }
 
             const artifactMd = artifactUrl
